@@ -1,0 +1,922 @@
+diff --git a/.gitignore b/.gitignore
+index 3b92a2d5..4ef414c3 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -4,6 +4,31 @@
+ __pycache__/
+ *.pyc
+ /games/*/ppc/
++/games/*/ppc
++/disc/
++/game/
++/save/
++/profile/
++/native-cache/
++/xnative-shaders/
++*.iso
++*.xex
++*.pe
++*.map
++*.pck
++*.bik
++*.key
++*.sav
++*.log
++*.bin
++*.dylib
++*.exe
++*.zip
++*.7z
++*.rar
++*.tar*
++*.app/
++*.DS_Store
+ /games/*/dlls/
+ /games/*/data/shader/
+ /games/*/data/pipeline_recipes.bin
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1228514f..f91b4d70 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,5 +1,11 @@
+ cmake_minimum_required(VERSION 3.20)
+ project(xport C CXX)
++if(IOS)
++    enable_language(OBJCXX)
++    add_compile_definitions(HALO_IOS=1)
++    include_directories("${HALO_SDL}/include")
++    add_subdirectory("${HALO_SDL}" "${CMAKE_BINARY_DIR}/sdl" EXCLUDE_FROM_ALL)
++endif()
+ 
+ set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+@@ -59,6 +65,10 @@ endif()
+ # Recompiled game code (XenonRecomp output). Regenerate with tools/recompile.bat.
+ file(GLOB XPORT_PPC_SOURCES CONFIGURE_DEPENDS ${XPORT_PPC_ROOT}/ppc_recomp.*.cpp)
+ 
++if(IOS)
++    add_library(xportppc INTERFACE)
++    target_include_directories(xportppc INTERFACE ${XPORT_PPC_ROOT} ${XENON_THIRDPARTY}/simde)
++else()
+ add_library(xportppc STATIC ${XPORT_PPC_SOURCES} ${XPORT_PPC_ROOT}/ppc_func_mapping.cpp)
+ # Same flags UnleashedRecomp uses for its recompiled library: the generated code type-puns
+ # through PPCRegister and relies on strict IEEE behaviour.
+@@ -66,6 +76,7 @@ target_compile_options(xportppc PRIVATE -fno-strict-aliasing ${XPORT_FP_STRICT})
+ target_include_directories(xportppc PUBLIC ${XPORT_PPC_ROOT} ${XENON_THIRDPARTY}/simde)
+ # guest_mmio.h first: it redefines PPC_MM_STORE_U32 to forward the APU register writes.
+ target_precompile_headers(xportppc PRIVATE ${XPORT_RUNTIME_ROOT}/apu/guest_mmio.h ${XPORT_PPC_ROOT}/ppc_recomp_shared.h)
++endif()
+ 
+ # Title DLLs recompiled like the game (game.cmake's XPORT_EXTRA_PPC_DIRS, written by
+ # tools/slot_dlls.py: Halo 3's Waves audio DLLs), one library each with its own declarations. Their
+@@ -112,6 +123,17 @@ target_compile_definitions(xportdeps PRIVATE O1HEAP_CLZ=__builtin_clzll)
+ # The runtime: kernel/XAM HLE, memory, threads, file system. Headless until phase 4.
+ file(GLOB_RECURSE XPORT_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XPORT_RUNTIME_ROOT}/*.cpp)
+ add_executable(xport ${XPORT_RUNTIME_SOURCES} ${XPORT_GAME_ROOT}/game.cpp)
++if(IOS)
++    target_compile_definitions(xport PRIVATE XPORT_SHARED)
++    target_sources(xport PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../ios_main.cpp")
++    set_source_files_properties("../ios_main.cpp" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
++    set_target_properties(xport PROPERTIES MACOSX_BUNDLE YES MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/../Info.plist")
++    target_link_libraries(xport PRIVATE "${HALO_GUEST}/libhalo_guest.a")
++    target_link_libraries(xport PRIVATE SDL3::SDL3-static
++        "${HALO_MVK}/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a"
++        "-framework Metal" "-framework QuartzCore" "-framework UIKit" "-framework IOSurface"
++        "-framework CoreGraphics" "-framework Foundation" "-framework GameController" "-framework CoreVideo")
++endif()
+ # The PC build is named after the game: build/x64-<game>/<game>.exe.
+ set_target_properties(xport PROPERTIES OUTPUT_NAME ${XPORT_GAME})
+ target_include_directories(xport PRIVATE ${XPORT_RUNTIME_ROOT} ${XPORT_GAME_ROOT})
+@@ -135,6 +157,50 @@ if (WIN32)
+         ${XNATIVE_DXC_DLL} $<TARGET_FILE_DIR:xport>)
+ endif()
+ target_include_directories(xport PRIVATE ${XENIA_GLUE} ${REX_GLUE})
++if(APPLE)
++    set(HALO_MAC_FFMPEG "" CACHE PATH "Configured Xenia FFmpeg build with xmaframes")
++    if(HALO_MAC_FFMPEG)
++        if(NOT IOS)
++            set_property(TARGET xport PROPERTY RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/audio-test")
++        endif()
++        set(xe "${CMAKE_CURRENT_SOURCE_DIR}/third_party/xenia-gpu")
++        add_library(mac_xma STATIC xenia_glue/apu.cc xenia_glue/memory.cc
++            xenia_glue/mac_audio.cc
++            ${xe}/src/xenia/apu/xma_context.cc
++            ${xe}/src/xenia/apu/xma_context_new.cc
++            ${xe}/src/xenia/apu/xma_context_fake.cc
++            ${xe}/src/xenia/base/bit_stream.cc
++            ${xe}/src/xenia/base/ring_buffer.cc
++            ${xe}/src/xenia/base/memory.cc
++            ${xe}/src/xenia/base/cvar.cc
++            ${xe}/src/xenia/base/memory_posix.cc
++            ${xe}/src/xenia/base/mutex.cc
++            ${xe}/src/xenia/base/filesystem.cc
++            ${xe}/src/xenia/base/filesystem_posix.cc
++            ${xe}/src/xenia/base/string.cc
++            ${xe}/src/xenia/base/clock.cc
++            ${xe}/src/xenia/base/clock_posix.cc
++            ${xe}/third_party/fmt/src/format.cc)
++        target_compile_options(mac_xma PRIVATE -ffunction-sections -fdata-sections)
++        target_link_options(xport PRIVATE -Wl,-dead_strip)
++        target_include_directories(mac_xma PRIVATE xenia_glue/shim ${xe} ${xe}/src
++            ${xe}/third_party ${xe}/third_party/fmt/include ${HALO_MAC_FFMPEG}
++            ${xe}/third_party/FFmpeg)
++        target_compile_definitions(mac_xma PRIVATE XE_OPTION_PROFILING=0 XE_OPTION_PROFILING_UI=0)
++        target_compile_options(mac_xma PRIVATE -fno-strict-aliasing -Wno-everything)
++        target_link_libraries(xport PRIVATE mac_xma
++            "${HALO_MAC_FFMPEG}/libavcodec/libavcodec.a" "${HALO_MAC_FFMPEG}/libavutil/libavutil.a")
++        set_source_files_properties(runtime/os/mac_probe.cpp runtime/apu/output.cpp
++            PROPERTIES COMPILE_DEFINITIONS HALO_MAC_AUDIO INCLUDE_DIRECTORIES /opt/homebrew/include)
++    endif()
++    set_source_files_properties(runtime/os/mac_probe.cpp PROPERTIES INCLUDE_DIRECTORIES /opt/homebrew/include)
++    target_link_libraries(xport PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,rex_xd3dhooks>" ${REX_LIBRARIES})
++    if(NOT IOS)
++        set_property(TARGET xport APPEND PROPERTY BUILD_RPATH "${REX_TP}/dxc-bin/lib/arm64;/opt/homebrew/lib")
++    else()
++        set_source_files_properties(runtime/os/mac_probe.cpp runtime/apu/output.cpp PROPERTIES INCLUDE_DIRECTORIES "${HALO_SDL}/include")
++    endif()
++endif()
+ if (WIN32)
+     target_link_libraries(xport PRIVATE ${XENIA_LIBRARIES})
+ endif()
+diff --git a/cmake/rexglue.cmake b/cmake/rexglue.cmake
+index db61c341..e91fb03c 100644
+--- a/cmake/rexglue.cmake
++++ b/cmake/rexglue.cmake
+@@ -49,7 +49,12 @@ set(REX_DEFINES
+     VK_NO_PROTOTYPES
+     REX_HAS_VULKAN=1
+     REXGLUE_BUILD_CONFIG="Release")
+-if (WIN32)
++if (APPLE)
++    list(APPEND REX_DEFINES VK_USE_PLATFORM_METAL_EXT REX_PLATFORM_MAC=1)
++    if(NOT IOS)
++        list(APPEND REX_INCLUDES /opt/homebrew/include)
++    endif()
++elseif (WIN32)
+     list(APPEND REX_DEFINES REX_PLATFORM_WINDOWS=1 NOMINMAX WIN32_LEAN_AND_MEAN
+         VK_USE_PLATFORM_WIN32_KHR)
+ else()
+@@ -66,7 +71,7 @@ function(rex_library name)
+         $<$<COMPILE_LANGUAGE:CXX>:-fno-char8_t>)
+     if (WIN32)
+         target_compile_options(${name} PRIVATE -march=haswell /EHsc /FI${REX_GLUE}/win_fixups.h)
+-    else()
++    elseif(NOT APPLE)
+         # NDK 27's libc++ 18 keeps std::jthread / std::stop_token behind the experimental library.
+         target_compile_options(${name} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fexperimental-library>)
+     endif()
+@@ -94,7 +99,16 @@ set(REX_CORE_SOURCES
+     diagnostics_policy.cpp filesystem.cpp filesystem_wildcard.cpp input_trace.cpp
+     gpu_flight_recorder.cpp logging.cpp memory.cpp mutex.cpp ring_buffer.cpp sha256.cpp
+     string_buffer.cpp threading.cpp timer_queue.cpp utf8.cpp vec128.cpp)
+-if (WIN32)
++if (APPLE)
++    list(APPEND REX_CORE_SOURCES atomic_posix.cpp clock_posix.cpp dbg_mac.cpp dynlib_posix.cpp
++        exception_handler_mac.cpp filesystem_mac.cpp fiber_posix.cpp mapped_memory_mac.cpp math_gcc.cpp
++        memory_mac.cpp platform/console_posix.cpp platform/env_posix.cpp seh_posix.cpp socket_posix.cpp
++        system_posix.cpp threading_mac.cpp)
++    if(IOS)
++        list(REMOVE_ITEM REX_CORE_SOURCES fiber_posix.cpp memory_mac.cpp)
++        list(APPEND REX_CORE_SOURCES fiber_ios.cpp memory_ios.cpp)
++    endif()
++elseif (WIN32)
+     list(APPEND REX_CORE_SOURCES atomic_win.cpp clock_win.cpp dbg_win.cpp dynlib_win.cpp
+         filesystem_win.cpp mapped_memory_win.cpp math_msvc.cpp memory_win.cpp
+         platform/env_win.cpp system_win.cpp threading_win.cpp)
+@@ -141,7 +155,10 @@ set(REX_UI_SOURCES
+     vulkan/vulkan_immediate_drawer.cpp vulkan/vulkan_instance.cpp vulkan/vulkan_mem_alloc.cpp
+     vulkan/vulkan_presenter.cpp vulkan/vulkan_provider.cpp vulkan/vulkan_submission_tracker.cpp
+     vulkan/vulkan_upload_buffer_pool.cpp vulkan/vulkan_util.cpp)
+-if (WIN32)
++if (APPLE)
++    enable_language(OBJCXX)
++    list(APPEND REX_UI_SOURCES surface_mac.cpp metal_layer_config_mac.mm vulkan/vulkan_moltenvk.cpp)
++elseif (WIN32)
+     list(APPEND REX_UI_SOURCES surface_win.cpp)
+ else()
+     list(APPEND REX_UI_SOURCES surface_android.cpp)
+@@ -200,6 +217,9 @@ string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," XNATIVE_SHADER_COMMON_HEX
+ file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/rexglue-generated/xenos_shader_common.inc
+     CONTENT "${XNATIVE_SHADER_COMMON_HEX}\n")
+ target_include_directories(rex_xnative PRIVATE ${REX_TP}/dxc-bin/inc ${XPORT_GAME_ROOT})
++if(APPLE)
++    target_sources(rex_xnative PRIVATE ${REX_NATIVE}/native_resource_reclaimer_mac.mm)
++endif()
+ # dxcapi.h's COM interfaces use __declspec(uuid) and __uuidof outside Windows too.
+ set_source_files_properties(${REX_NATIVE}/shader_translator.cpp PROPERTIES COMPILE_OPTIONS
+     -fms-extensions)
+@@ -213,6 +233,9 @@ set(REX_LIBRARIES rex_xnative rex_xenosrecomp rex_ui rex_core rex_mspack rex_spd
+ if (ANDROID)
+     list(APPEND REX_LIBRARIES dl)
+ endif()
++if (APPLE AND NOT IOS)
++    list(APPEND REX_LIBRARIES /opt/homebrew/lib/libSDL3.dylib "-framework Metal" "-framework QuartzCore" "-framework Foundation")
++endif()
+ 
+ # --- the OpenGL ES 3.2 renderer (XPORT_GPU_API=gles) ------------------------------------------
+ # rex_gles: the native renderer's title commands drawn with OpenGL ES (src/graphics/gles). Its
+diff --git a/games/halo4/game.cpp b/games/halo4/game.cpp
+index f8ab3e79..72e9224c 100644
+--- a/games/halo4/game.cpp
++++ b/games/halo4/game.cpp
+@@ -9,6 +9,24 @@
+ #include <kernel/memory.h>
+ #include <os/logger.h>
+ 
++#ifdef __APPLE__
++extern "C" PPC_FUNC(__imp__sub_8233DC78);
++extern "C" PPC_FUNC(__imp__sub_8233E030);
++static void ProbeStartup(PPCContext& ctx, uint8_t* base, PPCFunc* fn)
++{
++    const auto sp = ctx.r1.u32;
++    const auto reg = ctx.r31.u64;
++    const auto lr = ctx.lr;
++    fn(ctx, base);
++    if (lr == 0x82324284 || lr == 0x82324288)
++        fprintf(stderr, "startup lr=%llx sp=%x->%x r31=%llx->%llx saved=%llx\n",
++            (unsigned long long)lr, sp, ctx.r1.u32, (unsigned long long)reg,
++            (unsigned long long)ctx.r31.u64, (unsigned long long)PPC_LOAD_U64(sp-16));
++}
++PPC_FUNC(sub_8233DC78) { ProbeStartup(ctx, base, __imp__sub_8233DC78); }
++PPC_FUNC(sub_8233E030) { ProbeStartup(ctx, base, __imp__sub_8233E030); }
++#endif
++
+ namespace game
+ {
+     const char* Title()
+diff --git a/rexglue_glue/graphics.cpp b/rexglue_glue/graphics.cpp
+index 78358437..55af71e8 100644
+--- a/rexglue_glue/graphics.cpp
++++ b/rexglue_glue/graphics.cpp
+@@ -39,6 +39,10 @@
+ #include <rex/ui/presenter.h>
+ #ifdef __ANDROID__
+ #include <rex/ui/surface_android.h>
++#elif defined(__APPLE__)
++#include <rex/ui/surface_mac.h>
++#include <SDL3/SDL_video.h>
++struct ANativeWindow { SDL_Window* window; void* layer; int width, height; };
+ #endif
+ #include <rex/ui/window.h>
+ #include <rex/ui/windowed_app_context.h>
+@@ -183,6 +187,12 @@ class SurfaceWindow final : public rex::ui::Window {
+                          uint32_t(ANativeWindow_getHeight(window)), destruction_receiver);
+       OnSurfaceChanged(true);
+     }
++#elif defined(__APPLE__)
++    if (window) {
++      WindowDestructionReceiver destruction_receiver(this);
++      OnActualSizeUpdate(window->width, window->height, destruction_receiver);
++      OnSurfaceChanged(true);
++    }
+ #endif
+   }
+ 
+@@ -198,6 +208,9 @@ class SurfaceWindow final : public rex::ui::Window {
+     if (native_window_ && (allowed_types & rex::ui::Surface::kTypeFlag_AndroidNativeWindow)) {
+       return std::make_unique<rex::ui::AndroidNativeWindowSurface>(native_window_);
+     }
++#elif defined(__APPLE__)
++    if (native_window_ && (allowed_types & rex::ui::Surface::kTypeFlag_CAMetalLayer))
++      return std::make_unique<rex::ui::CAMetalLayerSurface>(native_window_->window, native_window_->layer);
+ #endif
+     (void)allowed_types;
+     return nullptr;
+diff --git a/runtime/apu/output.cpp b/runtime/apu/output.cpp
+index f8d4de9f..0fde836e 100644
+--- a/runtime/apu/output.cpp
++++ b/runtime/apu/output.cpp
+@@ -4,6 +4,9 @@
+ 
+ #include <apu/audio.h>
+ #include <apu/output.h>
++#if defined(HALO_MAC_AUDIO)
++#include <SDL3/SDL.h>
++#endif
+ 
+ #if defined(__ANDROID__)
+ #include <aaudio/AAudio.h>
+@@ -49,6 +52,20 @@ namespace
+     }
+ 
+     FILE* g_dump;
++#if defined(HALO_MAC_AUDIO)
++    SDL_AudioStream* g_macStream;
++    void SDLCALL MacPull(void*, SDL_AudioStream* stream, int bytes, int)
++    {
++        float block[1024];
++        while (bytes > 0)
++        {
++            const int frames = std::min(512, (bytes + 7) / 8);
++            Pull(block, frames);
++            if (!SDL_PutAudioStreamData(stream, block, frames * 8)) break;
++            bytes -= frames * 8;
++        }
++    }
++#endif
+ 
+ #if defined(__ANDROID__)
+     AAudioStream* g_stream;
+@@ -156,6 +173,8 @@ namespace
+         }
+         if (g_stream == nullptr)
+             return;
++#elif defined(HALO_MAC_AUDIO)
++        if (!g_macStream) return;
+ #else
+         return;
+ #endif
+@@ -182,6 +201,19 @@ bool audio_output::Open()
+     if (getenv("XPORT_AUDIO") != nullptr && strcmp(getenv("XPORT_AUDIO"), "0") == 0)
+         return false;
+     return OpenStream();
++#elif defined(HALO_MAC_AUDIO)
++    if (getenv("XPORT_AUDIO") && !strcmp(getenv("XPORT_AUDIO"), "0")) return false;
++    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return false;
++    const SDL_AudioSpec spec{SDL_AUDIO_F32, 2, XAUDIO_SAMPLES_HZ};
++    g_macStream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, MacPull, nullptr);
++    if (!g_macStream) return false;
++    if (!SDL_ResumeAudioStreamDevice(g_macStream))
++    {
++        SDL_DestroyAudioStream(g_macStream);
++        g_macStream = nullptr;
++        return false;
++    }
++    return true;
+ #else
+     return false;
+ #endif
+@@ -265,6 +297,13 @@ void audio_output::TakeDeviceStats(int32_t& xruns, double& deviceLatencyMs)
+ 
+ void audio_output::SetPaused(bool paused)
+ {
++#if defined(HALO_MAC_AUDIO)
++    if (g_macStream)
++    {
++        if (paused) SDL_PauseAudioStreamDevice(g_macStream);
++        else SDL_ResumeAudioStreamDevice(g_macStream);
++    }
++#endif
+ #if defined(__ANDROID__)
+     std::lock_guard guard{ g_streamMutex };
+     if (g_stream == nullptr)
+diff --git a/runtime/kernel/memory.cpp b/runtime/kernel/memory.cpp
+index d6f7a54f..3201a6b8 100644
+--- a/runtime/kernel/memory.cpp
++++ b/runtime/kernel/memory.cpp
+@@ -4,6 +4,9 @@
+ #include <os/thread_dump.h>
+ #ifndef _WIN32
+ #include <sys/syscall.h>
++#ifdef __APPLE__
++#include <fcntl.h>
++#endif
+ #endif
+ 
+ // the console sees its 512 MB of physical RAM at 0xA0000000 and again at 0xC0000000,
+@@ -88,7 +91,13 @@ Memory::Memory()
+ #else
+     // MAP_NORESERVE so the 4 GB are not charged against Android's commit limit; pages
+     // become real memory only when touched.
++#ifdef __APPLE__
++    constexpr int flags = MAP_ANON | MAP_PRIVATE;
++    constexpr int sharedFlags = MAP_SHARED;
++#else
+     constexpr int flags = MAP_ANON | MAP_PRIVATE | MAP_NORESERVE;
++    constexpr int sharedFlags = MAP_SHARED | MAP_NORESERVE;
++#endif
+     base = (uint8_t*)mmap((void*)0x100000000ull, PPC_MEMORY_SIZE, PROT_READ | PROT_WRITE, flags, -1, 0);
+ 
+     if (base == (uint8_t*)MAP_FAILED)
+@@ -104,21 +113,38 @@ Memory::Memory()
+ 
+     // The physical views replace their part of the anonymous mapping. memfd_create through
+     // syscall(): the libc wrapper needs API 30.
++#if HALO_IOS
++    const auto name = fmt::format("{}/tmp/halo4-XXXXXX", getenv("HOME"));
++    std::string temp = name;
++    const int fd = mkstemp(temp.data());
++    if (fd >= 0) unlink(temp.c_str());
++#elif defined(__APPLE__)
++    const auto name = fmt::format("/xport-{}-{:08x}", getpid(), arc4random());
++    const int fd = shm_open(name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
++    if (fd >= 0) shm_unlink(name.c_str());
++#else
+     const int fd = int(syscall(__NR_memfd_create, "xport-physical", 1u /* MFD_CLOEXEC */));
++#endif
+     bool mapped = fd >= 0 && ftruncate(fd, PHYSICAL_SIZE) == 0;
+     for (size_t view : PHYSICAL_VIEWS)
+     {
+         mapped = mapped && mmap(base + view, PHYSICAL_SIZE, PROT_READ | PROT_WRITE,
+-            MAP_SHARED | MAP_FIXED | MAP_NORESERVE, fd, 0) != MAP_FAILED;
++            sharedFlags | MAP_FIXED, fd, 0) != MAP_FAILED;
+     }
+     if (mapped)
+     {
+         // Xenia's physical_membase: GPU writes (resolves, fences) go here and so never fault on
+         // the write watches the GPU sets in the guest views.
+-        physical = (uint8_t*)mmap(nullptr, PHYSICAL_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
++        physical = (uint8_t*)mmap(nullptr, PHYSICAL_SIZE, PROT_READ | PROT_WRITE, sharedFlags, fd, 0);
+         if (physical == (uint8_t*)MAP_FAILED)
+             physical = nullptr;
+     }
++#if HALO_IOS
++    if (!physical) {
++        DiagPrint("iOS physical memory mapping failed: %d\n", errno);
++        std::abort();
++    }
++#endif
+     if (!mapped)
+         DiagPrint("guest memory: physical memory views failed (errno %d); D3D will stall\n", errno);
+     if (fd >= 0)
+diff --git a/runtime/main.cpp b/runtime/main.cpp
+index ae1babe2..4a099e01 100644
+--- a/runtime/main.cpp
++++ b/runtime/main.cpp
+@@ -89,6 +89,12 @@ int XportMain()
+ #ifndef XPORT_SHARED
+ int main(int argc, char* argv[])
+ {
++#if defined(__APPLE__)
++    if (getenv("XPORT_MAC_WINDOW")) {
++        extern int MacWindowMain();
++        return MacWindowMain();
++    }
++#endif
+     return XportMain();
+ }
+ #endif
+diff --git a/runtime/os/crash.cpp b/runtime/os/crash.cpp
+index 709d61cb..f89cd7c3 100644
+--- a/runtime/os/crash.cpp
++++ b/runtime/os/crash.cpp
+@@ -13,7 +13,12 @@
+ #else
+ #include <signal.h>
+ #include <dlfcn.h>
++#ifdef __APPLE__
++#include <sys/ucontext.h>
++#include <pthread.h>
++#else
+ #include <sys/prctl.h>
++#endif
+ #include <unwind.h>
+ #endif
+ #include <xport_gpu.h>
+@@ -242,7 +247,10 @@ static void PrintHostFrame(const char* label, uint64_t address)
+ // driver, can cut it short; lr still names the caller of the faulting function).
+ static void DumpHostStack(const ucontext_t* uc)
+ {
+-#if defined(__aarch64__)
++#if defined(__APPLE__)
++    PrintHostFrame("host pc", uc->uc_mcontext->__ss.__pc);
++    PrintHostFrame("host lr", uc->uc_mcontext->__ss.__lr);
++#elif defined(__aarch64__)
+     PrintHostFrame("host pc", uc->uc_mcontext.pc);
+     PrintHostFrame("host lr", uc->uc_mcontext.regs[30]);
+     auto* frame = reinterpret_cast<const uint64_t*>(uc->uc_mcontext.regs[29]);
+@@ -280,7 +288,9 @@ static void CrashHandler(int sig, siginfo_t* info, void* ucontext)
+     DiagOpenReportFile();
+     Dl_info dl{};
+     const auto* uc = static_cast<ucontext_t*>(ucontext);
+-#if defined(__aarch64__)
++#if defined(__APPLE__)
++    const uint64_t pc = uc->uc_mcontext->__ss.__pc;
++#elif defined(__aarch64__)
+     const uint64_t pc = uc->uc_mcontext.pc;
+ #else
+     const uint64_t pc = uc->uc_mcontext.gregs[REG_RIP];
+@@ -290,8 +300,13 @@ static void CrashHandler(int sig, siginfo_t* info, void* ucontext)
+         (unsigned long long)(pc - uint64_t(dl.dli_fbase)), (unsigned long long)uint64_t(info->si_addr));
+     LOGFN_ERROR("crash: signal {} at {}+0x{:X}, fault 0x{:X}", sig, dl.dli_fname ? dl.dli_fname : "?", pc - uint64_t(dl.dli_fbase), uint64_t(info->si_addr));
+     char threadName[16] = {};
++#ifdef __APPLE__
++    pthread_getname_np(pthread_self(), threadName, sizeof(threadName));
++    DiagPrint("  thread '%s'\n", threadName);
++#else
+     prctl(PR_GET_NAME, threadName);
+     DiagPrint("  thread %d '%s'\n", int(gettid()), threadName);
++#endif
+     DumpHostStack(uc);
+     DumpGuestState(uint64_t(info->si_addr));
+     fflush(stderr);
+diff --git a/runtime/os/mac_probe.cpp b/runtime/os/mac_probe.cpp
+new file mode 100644
+index 00000000..08e5ed23
+--- /dev/null
++++ b/runtime/os/mac_probe.cpp
+@@ -0,0 +1,77 @@
++#ifdef __APPLE__
++#include <xport_gpu.h>
++#include <xport_apu.h>
++#include <atomic>
++#include <SDL3/SDL.h>
++#include <SDL3/SDL_metal.h>
++#include <os/touch_pad.h>
++#include <kernel/xam.h>
++struct ANativeWindow { SDL_Window* window; void* layer; int width, height; };
++void SetGpuSurface(ANativeWindow*);
++int XportMain();
++int MacWindowMain() {
++    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) return 1;
++    auto* win=SDL_CreateWindow("Halo 4 — Mac probe",1280,720,SDL_WINDOW_METAL);
++    if (!win) return 1;
++    auto view=SDL_Metal_CreateView(win);
++    if (!view) return 1;
++    ANativeWindow surface{win,SDL_Metal_GetLayer(view),0,0};
++    if (!surface.layer || !SDL_GetWindowSizeInPixels(win,&surface.width,&surface.height)) return 1;
++    SetGpuSurface(&surface);
++    std::thread([]{std::_Exit(XportMain());}).detach();
++    SDL_Gamepad* pad=nullptr;
++    for (;;) {
++        SDL_Event event;
++        while(SDL_PollEvent(&event)) {
++            if(event.type==SDL_EVENT_QUIT) std::_Exit(0);
++            if(event.type==SDL_EVENT_GAMEPAD_ADDED && !pad) pad=SDL_OpenGamepad(event.gdevice.which);
++            if(event.type==SDL_EVENT_GAMEPAD_REMOVED && pad && SDL_GetGamepadID(pad)==event.gdevice.which) {
++                SDL_CloseGamepad(pad);pad=nullptr;
++            }
++        }
++        os::touch_pad::State state{};
++        if(pad && SDL_GamepadConnected(pad)) {
++            const SDL_GamepadButton buttons[]={SDL_GAMEPAD_BUTTON_DPAD_UP,SDL_GAMEPAD_BUTTON_DPAD_DOWN,
++                SDL_GAMEPAD_BUTTON_DPAD_LEFT,SDL_GAMEPAD_BUTTON_DPAD_RIGHT,SDL_GAMEPAD_BUTTON_START,
++                SDL_GAMEPAD_BUTTON_BACK,SDL_GAMEPAD_BUTTON_LEFT_STICK,SDL_GAMEPAD_BUTTON_RIGHT_STICK,
++                SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER};
++            for(int i=0;i<10;i++) if(SDL_GetGamepadButton(pad,buttons[i])) state.buttons|=1<<i;
++            for(int i=0;i<4;i++) if(SDL_GetGamepadButton(pad,SDL_GamepadButton(i))) state.buttons|=0x1000<<i;
++            auto axis=[&](SDL_GamepadAxis a){return SDL_GetGamepadAxis(pad,a);};
++            state.thumbLX=axis(SDL_GAMEPAD_AXIS_LEFTX);state.thumbLY=~axis(SDL_GAMEPAD_AXIS_LEFTY);
++            state.thumbRX=axis(SDL_GAMEPAD_AXIS_RIGHTX);state.thumbRY=~axis(SDL_GAMEPAD_AXIS_RIGHTY);
++            state.leftTrigger=axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER)>>7;
++            state.rightTrigger=axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)>>7;
++        }
++        os::touch_pad::Set(state);
++        SDL_Delay(8);
++    }
++}
++// Diagnostic target only: no Xenia fallback or XMA decoding.
++namespace xportgpu {
++static std::atomic<bool (*)(void*)> fault{};
++static std::atomic<void (*)(uint32_t,uint32_t)> prepare{};
++bool Initialize(uint8_t*,uint8_t*,uint32_t,InterruptFunction){return false;}
++bool IsActive(){return false;}
++std::string DebugStatus(){return "Xenia unavailable";}
++void SetSurface(ANativeWindow*){}
++void InitializeRingBuffer(uint32_t,uint32_t){}
++void EnableReadPointerWriteBack(uint32_t,uint32_t){}
++void UpdateWritePointer(uint32_t){}
++void MarkVblank(){}
++void WriteSwapPacket(uint32_t,uint32_t){}
++bool HandleWriteFault(void* address){auto fn=fault.load();return fn && fn(address);}
++void PrepareHostWrite(uint32_t address,uint32_t length){if(auto fn=prepare.load())fn(address,length);}
++}
++extern "C" void xport_set_native_write_watch(bool (*f)(void*),void (*p)(uint32_t,uint32_t)){
++    xportgpu::fault.store(f); xportgpu::prepare.store(p);
++}
++#ifndef HALO_MAC_AUDIO
++namespace xportapu {
++bool Initialize(uint8_t*,uint8_t*,uint32_t,uint32_t){return false;}
++void AllocateContext(uint32_t){}
++void ReleaseContext(uint32_t){}
++void WriteRegister(uint32_t,uint32_t){}
++}
++#endif
++#endif
+diff --git a/third_party/rexglue/src/graphics/xnative/graphics_system.cpp b/third_party/rexglue/src/graphics/xnative/graphics_system.cpp
+index 42aad7b5..7ba3002f 100644
+--- a/third_party/rexglue/src/graphics/xnative/graphics_system.cpp
++++ b/third_party/rexglue/src/graphics/xnative/graphics_system.cpp
+@@ -66,7 +66,9 @@
+ 
+ #if defined(__APPLE__) && defined(__MACH__)
+ #include <mach/mach.h>
++#if !HALO_IOS
+ #include <mach/mach_vm.h>
++#endif
+ #include <mach/vm_region.h>
+ #include <mach/vm_statistics.h>
+ #include <malloc/malloc.h>
+@@ -2353,6 +2355,7 @@ NativeProcessMemorySnapshot QueryNativeProcessMemorySnapshot(bool include_vm_reg
+     return snapshot;
+   }
+ 
++#if !HALO_IOS
+   const auto classify_region = [](uint32_t tag, uint8_t share_mode) {
+     using ProcessVmCategory = memory::ProcessVmCategory;
+     switch (tag) {
+@@ -2421,6 +2424,7 @@ NativeProcessMemorySnapshot QueryNativeProcessMemorySnapshot(bool include_vm_reg
+     }
+     address += size;
+   }
++#endif
+ #endif
+   return snapshot;
+ }
+@@ -8212,6 +8216,7 @@ void NativeGraphicsSystem::SyncMemExportRegions(VkCommandBuffer command_buffer)
+   }
+   auto* vulkan_provider = static_cast<ui::vulkan::VulkanProvider*>(provider_.get());
+   const auto& dfn = vulkan_provider->vulkan_device()->functions();
++#if !defined(__APPLE__)
+   for (auto it = memexport_retired_.begin(); it != memexport_retired_.end();) {
+     if (memexport_frame_ - it->first > 8) {
+       DestroyNativeUploadBuffer(it->second->buffer);
+@@ -8220,12 +8225,19 @@ void NativeGraphicsSystem::SyncMemExportRegions(VkCommandBuffer command_buffer)
+       ++it;
+     }
+   }
++#endif
+   bool released = false;
+   for (auto it = memexport_regions_.begin(); it != memexport_regions_.end();) {
+     if (memexport_frame_ - (*it)->last_used_frame > 600) {
+       REXLOG_INFO("xnative-memexport: released region {:08X}+{:X}", (*it)->guest_base,
+                   (*it)->bytes);
++#if defined(__APPLE__)
++      // Frame age is not a GPU completion signal. Retire the guest mapping
++      // now but retain its backing until the renderer is drained.
++      memexport_retired_.emplace_back(memexport_frame_, std::move(*it));
++#else
+       DestroyNativeUploadBuffer((*it)->buffer);
++#endif
+       it = memexport_regions_.erase(it);
+       released = true;
+     } else {
+@@ -14707,6 +14719,10 @@ bool NativeGraphicsSystem::EnsureFrameConstantArenaCapacity() {
+     required_capacity = extra > maximum_capacity - required_capacity ? maximum_capacity
+                                                                      : required_capacity + extra;
+   }
++#if defined(__APPLE__)
++  // Keep each slot's initial backing stable across the menu-to-campaign transition.
++  required_capacity = std::max(required_capacity, std::min<VkDeviceSize>(maximum_capacity, 32ull << 20));
++#endif
+   if (arena.storage.capacity < required_capacity) {
+     if (required_capacity >
+         std::numeric_limits<VkDeviceSize>::max() - (kNativeConstantArenaGrowthGranularity - 1)) {
+@@ -14728,6 +14744,18 @@ bool NativeGraphicsSystem::EnsureFrameConstantArenaCapacity() {
+       DestroyNativeUploadBuffer(replacement);
+       return false;
+     }
++#if defined(__APPLE__)
++    // MoltenVK may still reference the old backing after slot retirement.
++    if (arena.storage.buffer) {
++      std::vector<ui::vulkan::VulkanDevice::Queue::Acquisition> queues;
++      for (const auto& family : vulkan_device->queue_families())
++        for (const auto& queue : family.queues) queues.emplace_back(queue->Acquire());
++      if (vulkan_device->functions().vkDeviceWaitIdle(vulkan_device->device()) != VK_SUCCESS) {
++        DestroyNativeUploadBuffer(replacement);
++        return false;
++      }
++    }
++#endif
+     if (!arena.index.SetByteCapacity(size_t(replacement.capacity))) {
+       DestroyNativeUploadBuffer(replacement);
+       return false;
+@@ -21258,6 +21286,12 @@ bool NativeGraphicsSystem::EnsureFrameUploadCapacity(
+   } else {
+     upload_underutilized_frame_count_ = 0;
+   }
++#if defined(__APPLE__)
++  // Keep the slot's high-water allocation until renderer shutdown. MoltenVK
++  // can retain references beyond the frame ring's retirement point.
++  upload_underutilized_frame_count_ = 0;
++  return true;
++#endif
+   if (ShouldShrinkNativeUploadBuffer(current_capacity, kNativeUploadBufferSize, required_capacity,
+                                      desired_capacity, upload_underutilized_frame_count_,
+                                      kNativeUploadShrinkObservationFrames)) {
+@@ -21507,6 +21541,10 @@ bool NativeGraphicsSystem::EnsureFrameUploadCapacityFast(
+   } else {
+     upload_underutilized_frame_count_ = 0;
+   }
++#if defined(__APPLE__)
++  upload_underutilized_frame_count_ = 0;
++  return true;
++#endif
+   if (ShouldShrinkNativeUploadBuffer(current_capacity, kNativeUploadBufferSize, required_capacity,
+                                      desired_capacity, upload_underutilized_frame_count_,
+                                      kNativeUploadShrinkObservationFrames)) {
+@@ -39687,6 +39725,10 @@ void NativeGraphicsSystem::DestroyNativeRendererObjects() {
+   }
+ 
+   DestroyNativeUploadBuffer(upload_buffer_);
++#if defined(__APPLE__)
++  for (auto& retired : memexport_retired_) DestroyNativeUploadBuffer(retired.second->buffer);
++  memexport_retired_.clear();
++#endif
+   upload_buffer_ = {};
+   for (NativeUploadBuffer& overflow : overflow_upload_buffers_) {
+     DestroyNativeUploadBuffer(overflow);
+diff --git a/third_party/rexglue/src/graphics/xnative/native_texture_disk_cache.cpp b/third_party/rexglue/src/graphics/xnative/native_texture_disk_cache.cpp
+index ddaea1ed..6e48fbdc 100644
+--- a/third_party/rexglue/src/graphics/xnative/native_texture_disk_cache.cpp
++++ b/third_party/rexglue/src/graphics/xnative/native_texture_disk_cache.cpp
+@@ -108,7 +108,9 @@ uint64_t FileSize(int fd) {
+ // keep them in the page cache. The phone runs short of memory in game (kswapd at 63 % of a core,
+ // 4 GB in swap; 2026-10-26), and the pack file reaches hundreds of MB.
+ void DropPageCache(int fd, uint64_t offset, uint64_t size) {
++#ifndef __APPLE__
+   posix_fadvise(fd, off_t(offset), off_t(size), POSIX_FADV_DONTNEED);
++#endif
+ }
+ #endif
+ 
+@@ -308,7 +310,11 @@ void NativeTextureDiskCache::QueueWarm(uint64_t first, uint64_t last, Read& read
+ void NativeTextureDiskCache::WarmMain() {
+ #if !defined(_WIN32)
+   // "XpTexCache" in the name: thread_policy.cpp keeps it on the little cores (nothing waits for it).
++#ifdef __APPLE__
++  pthread_setname_np("XpTexCacheWarm");
++#else
+   pthread_setname_np(pthread_self(), "XpTexCacheWarm");
++#endif
+   const uint64_t page = uint64_t(sysconf(_SC_PAGESIZE));
+   std::unique_lock lock(warm_mutex_);
+   while (true) {
+@@ -399,7 +405,11 @@ bool NativeTextureDiskCache::Resident(const Read& read) const {
+ #else
+   std::vector<unsigned char> resident(pages);
+ #endif
++#ifdef __APPLE__
++  if (mincore(reinterpret_cast<void*>(first), size_t(last - first), reinterpret_cast<char*>(resident.data())) != 0) {
++#else
+   if (mincore(reinterpret_cast<void*>(first), size_t(last - first), resident.data()) != 0) {
++#endif
+     return true;  // unknown: the copy faults in what is missing
+   }
+   for (unsigned char flags : resident) {
+@@ -473,7 +483,11 @@ NativeTextureDiskCache::Stats NativeTextureDiskCache::TakeStats() {
+ 
+ void NativeTextureDiskCache::ThreadMain() {
+ #if !defined(_WIN32)
++#ifdef __APPLE__
++  pthread_setname_np("XpTexCache");
++#else
+   pthread_setname_np(pthread_self(), "XpTexCache");
++#endif
+ #endif
+   std::unique_lock lock(mutex_);
+   while (true) {
+@@ -581,7 +595,11 @@ void NativeTextureDiskCache::DoWrite(PendingWrite& write) {
+ void NativeTextureDiskCache::SyncAndPublish() {
+ #if !defined(_WIN32)
+   // The records' bytes are on the storage before an index entry names them.
++#ifdef __APPLE__
++  bool published = fsync(pack_fd_) == 0;
++#else
+   bool published = fdatasync(pack_fd_) == 0;
++#endif
+   if (published) {
+     const uint64_t first = unsynced_.front().second.offset;
+     DropPageCache(pack_fd_, first, pack_end_ - first);
+diff --git a/third_party/rexglue/src/graphics/xnative/shader_translator.cpp b/third_party/rexglue/src/graphics/xnative/shader_translator.cpp
+index a974fa3c..effd3bac 100644
+--- a/third_party/rexglue/src/graphics/xnative/shader_translator.cpp
++++ b/third_party/rexglue/src/graphics/xnative/shader_translator.cpp
+@@ -293,8 +293,12 @@ DxcCreateInstanceProc DxcCreate() {
+     if (HMODULE module = LoadLibraryW(L"dxcompiler.dll")) {
+       proc = reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(module, "DxcCreateInstance"));
+     }
++#else
++#if defined(__APPLE__)
++    if (void* module = dlopen("@rpath/libdxcompiler.dylib", RTLD_NOW | RTLD_LOCAL)) {
+ #else
+     if (void* module = dlopen("libdxcompiler.so", RTLD_NOW | RTLD_LOCAL)) {
++#endif
+       proc = reinterpret_cast<DxcCreateInstanceProc>(dlsym(module, "DxcCreateInstance"));
+     }
+ #endif
+diff --git a/third_party/rexglue/src/ui/vulkan/vulkan_instance.cpp b/third_party/rexglue/src/ui/vulkan/vulkan_instance.cpp
+index 9640eacf..623fb7a5 100644
+--- a/third_party/rexglue/src/ui/vulkan/vulkan_instance.cpp
++++ b/third_party/rexglue/src/ui/vulkan/vulkan_instance.cpp
+@@ -29,6 +29,10 @@
+ #if REX_PLATFORM_MAC
+ #include "vulkan_moltenvk.h"
+ #endif
++#if HALO_IOS
++extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance, const char*);
++extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance, const VkAllocationCallbacks*);
++#endif
+ 
+ #if REX_PLATFORM_ANDROID
+ // (runtime/os/vk_driver.cpp) on Adreno phones, a libvulkan.so handle that loads Mesa's
+@@ -92,7 +96,10 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+ 
+   bool functions_loaded = true;
+   bool loader_loaded = false;
+-#if REX_PLATFORM_MAC
++#if HALO_IOS
++  ifn.vkGetInstanceProcAddr = ::vkGetInstanceProcAddr;
++  ifn.vkDestroyInstance = ::vkDestroyInstance;
++#elif REX_PLATFORM_MAC
+   const MacOSVulkanRuntimePaths macos_runtime_paths = DetectMacOSVulkanRuntimePaths();
+   ConfigureMacOSVulkanEnvironment(macos_runtime_paths);
+ 
+@@ -145,11 +152,13 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
+   }
+ #endif
+ 
++#if !HALO_IOS
+ #define XE_VULKAN_LOAD_LOADER_FUNCTION(name) \
+   functions_loaded &= (ifn.name = vulkan_instance->loader_.GetSymbol<PFN_##name>(#name)) != nullptr;
+   XE_VULKAN_LOAD_LOADER_FUNCTION(vkGetInstanceProcAddr);
+   XE_VULKAN_LOAD_LOADER_FUNCTION(vkDestroyInstance);
+ #undef XE_VULKAN_LOAD_LOADER_FUNCTION
++#endif
+   if (!functions_loaded) {
+     REXLOG_ERROR("Failed to get Vulkan loader function pointers");
+     return nullptr;
+diff --git a/third_party/xenia-gpu/src/xenia/apu/xma_context.cc b/third_party/xenia-gpu/src/xenia/apu/xma_context.cc
+index 78c648e1..406923cd 100644
+--- a/third_party/xenia-gpu/src/xenia/apu/xma_context.cc
++++ b/third_party/xenia-gpu/src/xenia/apu/xma_context.cc
+@@ -36,9 +36,14 @@ extern "C" {
+ namespace xe {
+ namespace apu {
+ 
++#if defined(__APPLE__)
++// xportapu dispatches Work synchronously, without Xenia's decoder thread.
++XmaContext::XmaContext() = default;
++#else
+ XmaContext::XmaContext()
+     : work_completion_event_(
+           xe::threading::Event::CreateAutoResetEvent(false)) {}
++#endif
+ 
+ XmaContext::~XmaContext() {}
+ 
+diff --git a/tools/halo4-macos.sh b/tools/halo4-macos.sh
+new file mode 100644
+index 00000000..f28baa0f
+--- /dev/null
++++ b/tools/halo4-macos.sh
+@@ -0,0 +1,46 @@
++#!/bin/bash
++set -euo pipefail
++cd "$(dirname "$0")/.."
++root=$PWD
++work=$root/work/halo4-mac
++disc=${2:-}
++[[ -f "$disc/default.xex" ]] || { echo "Usage: bash tools/halo4-macos.sh build|play /absolute/path/to/disc"; exit 1; }
++[[ "$disc" = /* ]] || exit 1
++echo "7a259ba6fe76f9723d2b28f464ff064254fc6274c12db7c8331c0e80c937971b  $disc/default.xex" | shasum -a 256 -c -
++mkdir -p "$work" bin
++case "$1" in
++build)
++  xr=third_party/XenonRecomp
++  t=$work/translator
++  cmake -S "$xr" -B "$t" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
++  cmake --build "$t" -j4 --target XenonRecomp XenonAnalyse
++  for tool in XenonRecomp XenonAnalyse; do ln -s "$t/$tool/$tool" "bin/$tool.exe"; done
++  c++ -std=c++17 -I"$xr/XenonUtils" -I"$xr/thirdparty/simde" tools/xexinfo/xexinfo.cpp \
++    "$t/XenonUtils/libXenonUtils.a" "$t/thirdparty/disasm/libdisasm.a" -o bin/xexinfo.exe
++  python3 -I tools/xport.py "$disc/default.xex" "$work/translation"
++  ln -s "$work/translation/ppc" games/halo4/ppc
++  ff="$work/ffmpeg"
++  mkdir -p "$ff"
++  (
++    cd "$ff"
++    ln -s "$root/third_party/xenia-gpu/third_party/FFmpeg" src
++    sh src/configure --disable-everything --disable-programs --disable-doc --disable-network \
++      --disable-autodetect --disable-asm --disable-debug --enable-decoder=xmaframes \
++      --disable-avformat --disable-avdevice --disable-avfilter --disable-swresample --disable-swscale
++    make -j4 libavcodec/libavcodec.a libavutil/libavutil.a 'SRC_PATH=src' 'VERSION_SH=sh src/ffbuild/version.sh'
++  )
++  cmake -S . -B "$work/native" -G Ninja -DXPORT_GAME=halo4 -DCMAKE_BUILD_TYPE=Release \
++    -DCMAKE_OSX_ARCHITECTURES=arm64 -DHALO_MAC_FFMPEG="$ff"
++  cmake --build "$work/native" -j4 --target xport
++  ;;
++play)
++  cd "$work"
++  mkdir -p profile
++  export XPORT_LANGUAGE="${XPORT_LANGUAGE:-1}"
++  export XPORT_GAME_DIR="$disc" XPORT_SAVE_DIR="$PWD/profile" XPORT_MAC_WINDOW=1 XPORT_GPU=native
++  export XNATIVE_SHADER_CACHE_DIR="$PWD/shaders"
++  export XNATIVE_CVARS='vulkan_moltenvk_synchronous_queue_submits=true,xnative_max_queued_frames=1,xnative_pipelined_recording=false,xnative_async_command_retire=false,xnative_async_pipelines=false,xnative_full_barriers=true,xnative_memexport_compute=0,xnative_memexport_batch=0'
++  exec ./native/audio-test/halo4
++  ;;
++*) exit 1 ;;
++esac
+diff --git a/xenia_glue/mac_audio.cc b/xenia_glue/mac_audio.cc
+new file mode 100644
+index 00000000..42d9754b
+--- /dev/null
++++ b/xenia_glue/mac_audio.cc
+@@ -0,0 +1,17 @@
++#include "xenia/base/logging.h"
++#include <cstdio>
++namespace xe::logging {
++bool ShouldLog(LogLevel level, uint32_t) {
++  return level == LogLevel::Error || level == LogLevel::Warning || level == LogLevel::Info;
++}
++namespace internal {
++std::pair<char*, size_t> GetThreadBuffer() {
++  thread_local char line[2048];
++  return {line, sizeof(line)};
++}
++void AppendLogLine(LogLevel, char, size_t size) {
++  auto [buf, capacity] = GetThreadBuffer();
++  fprintf(stderr, "%.*s\n", int(std::min(size, capacity)), buf);
++}
++}
++}
