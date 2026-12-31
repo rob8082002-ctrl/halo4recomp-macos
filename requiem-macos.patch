@@ -1,0 +1,469 @@
+diff --git a/rexglue_glue/xd3d/d3d_hooks.cpp b/rexglue_glue/xd3d/d3d_hooks.cpp
+index 53f72912..0854f428 100644
+--- a/rexglue_glue/xd3d/d3d_hooks.cpp
++++ b/rexglue_glue/xd3d/d3d_hooks.cpp
+@@ -3029,7 +3029,10 @@ PPC_FUNC(sub_8226DDF8) {
+                 LoadU32(base, kTitleFrameCounter), q6_piece, q6_key, flags, ctx.r3.u32,
+                 Q6Entry(base, int32_t(LoadU32(base, index_pointer))));
+   }
+-  const int32_t extra = REXCVAR_GET(xport_h4_occlusion_extra_frames);
++  extern bool Halo4MainMenuMapActive();
++  const int32_t configured = REXCVAR_GET(xport_h4_occlusion_extra_frames);
++  const int32_t extra = configured == 0 &&
++      Halo4MainMenuMapActive() ? 2 : configured;
+   if (!IsNativeMode() || extra <= 0 || !(flags & 1) || !ctx.r3.u32 || !index_pointer) return;
+   const int32_t index = int32_t(LoadU32(base, index_pointer));
+   if (index < 0 || index >= 1024) return;
+@@ -3038,6 +3041,11 @@ PPC_FUNC(sub_8226DDF8) {
+   // Just issued (+0 set, +8 this frame): sub_822F1318 drops it once the frame is 3 past +8.
+   if (*GuestPointer(base, entry) == 1 && LoadU32(base, entry + 8) == frame) {
+     StoreU32(base, entry + 8, frame + uint32_t(extra));
++    if (configured == 0) {
++      static std::atomic<bool> logged{false};
++      if (!logged.exchange(true))
++        REXLOG_INFO("Halo 4 main menu query extended by two frames");
++    }
+   }
+ }
+ 
+diff --git a/runtime/kernel/io/nt_file.cpp b/runtime/kernel/io/nt_file.cpp
+index e0246520..15e0c5cd 100644
+--- a/runtime/kernel/io/nt_file.cpp
++++ b/runtime/kernel/io/nt_file.cpp
+@@ -20,6 +20,13 @@
+ #include <map>
+ #include <mutex>
+ 
++#if XPORT_TITLE_ID == 0x4D530919
++static std::atomic<bool> mainMenuMap{false};
++bool Halo4MainMenuMapActive() { return mainMenuMap.load(); }
++void Halo4LeaveMenuForGameplay() {
++    if (mainMenuMap.exchange(false)) LOGF("Halo 4 menu query scope: {} (gameplay draw)", "off");
++}
++#endif
+ struct Event;
+ uint32_t NtSetEvent(Event* handle, be<uint32_t>* previousState);
+ 
+@@ -597,6 +604,24 @@ uint32_t NtCreateFile(be<uint32_t>* fileHandle, uint32_t desiredAccess, XOBJECT_
+         }
+     }
+ 
++#if XPORT_TITLE_ID == 0x4D530919
++    // Only successful scene opens count. Shared packs and .mapinfo are metadata.
++    const auto separator = guestPath.find_last_of("\\/");
++    const auto leaf = std::string_view(guestPath).substr(separator + 1);
++    if (leaf.ends_with(".map") && separator != std::string::npos) {
++        const auto folder = guestPath.substr(0, separator);
++        if (folder.ends_with("\\maps") || folder.ends_with("/maps")) {
++            const auto map = Lower(leaf);
++            const bool menu = map == "mainmenu.map";
++            const bool scene = menu || (map.size() > 5 && map[0] == 'm' &&
++                                        map[1] >= '0' && map[1] <= '9') ||
++                               map.starts_with("ff") || map.starts_with("dlc");
++            if (scene && mainMenuMap.exchange(menu) != menu)
++                LOGF("Halo 4 menu query scope: {}", menu ? "on" : "off");
++
++        }
++    }
++#endif
+     // XPORT_LOG_FILES=1 lists every open: in headless runs it shows how far loading got.
+     static const bool s_logFiles = getenv("XPORT_LOG_FILES") != nullptr;
+     if (s_logFiles)
+diff --git a/third_party/rexglue/src/graphics/xnative/graphics_system.cpp b/third_party/rexglue/src/graphics/xnative/graphics_system.cpp
+index 104e3675..594d069e 100644
+--- a/third_party/rexglue/src/graphics/xnative/graphics_system.cpp
++++ b/third_party/rexglue/src/graphics/xnative/graphics_system.cpp
+@@ -970,6 +970,10 @@ REXCVAR_DEFINE_UINT32(
+     xnative_texture_memory_limit_mb, 0, "Xcompiler/Graphics/Native Renderer",
+     "Optional native texture heap budget cap in MiB (0 uses the Vulkan driver budget)");
+ 
++#if XPORT_TITLE_ID == 0x4D530919 && REX_PLATFORM_MAC
++bool Halo4MainMenuMapActive();
++void Halo4LeaveMenuForGameplay();
++#endif
+ namespace rex::graphics::xnative {
+ 
+ static std::atomic<bool> g_native_profile_capture_requested{false};
+@@ -7398,6 +7402,30 @@ bool NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_t co
+     if (vertex_fetch_slots[0] | vertex_fetch_slots[1] | vertex_fetch_slots[2]) {
+       native_command.computed_fetch_shader = true;
+       CaptureComputedFetches(device_state, vertex_fetch_slots, native_command);
++#if XPORT_TITLE_ID == 0x4D530919 && REX_PLATFORM_MAC
++      // The two C6BA draws ping-pong through adjacent 128-record buffers. The
++      // first consumes fresh guest spawns even if its address is also covered
++      // by an older, larger GPU export. The second consumes the first output.
++      const auto shader = producer_state == producer_device_shader_states_.end()
++          ? producer_shader_metadata_.end()
++          : producer_shader_metadata_.find(producer_state->second.vertex_shader);
++      if (shader != producer_shader_metadata_.end() && shader->second.hash == 0xC6BA55008248B5B7ull &&
++          native_command.type == CommandType::kDrawPrimitive) {
++        constexpr size_t stream = kVertexConstantsOffset + 130 * 16;
++        const auto dest = (LoadGuestWord(device_state, stream) << 2) & 0x1FFFFFFFu;
++        const auto format = LoadGuestWord(device_state, stream + 8);
++        const auto count = LoadGuestWord(device_state, stream + 12);
++        for (auto& fetch : native_command.computed_fetches) {
++          if (fetch.slot != 95 || fetch.size != 128 * 128 || fetch.endian != 2 ||
++              (format & 0xFF803F07u) != 0x4B002602u || count != 0x4B004000u ||
++              (dest != fetch.address + fetch.size && dest + fetch.size != fetch.address)) continue;
++          const auto* source = memory_->TranslatePhysical<const uint8_t*>(fetch.address);
++          if (!source) continue;
++          fetch.data = std::make_shared<const std::vector<uint8_t>>(source, source + fetch.size);
++          fetch.cpu_spawn = true;
++        }
++      }
++#endif
+     }
+ #endif
+     for (uint32_t stage = 0; stage < kShaderTextureCount; ++stage) {
+@@ -17055,7 +17083,7 @@ memory::Snapshot NativeGraphicsSystem::CollectNativeMemorySnapshot(uint32_t subm
+   uint64_t null_bytes = 0;
+   uint64_t null_count = 0;
+   for (const NativeImageResource* resource :
+-       {&null_texture_2d_, &null_texture_2d_array_, &null_texture_3d_, &null_texture_cube_}) {
++       {&zero_image_2d_, &null_texture_2d_, &null_texture_2d_array_, &null_texture_3d_, &null_texture_cube_}) {
+     if (resource->memory) {
+       null_bytes += resource->allocation_size;
+       ++null_count;
+@@ -18471,6 +18499,11 @@ bool NativeGraphicsSystem::MemExportComputeWanted() const {
+   vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceProperties(
+       vulkan_device->physical_device(), &device_properties);
+   const bool adreno = device_properties.vendorID == 0x5143;
++#if XPORT_TITLE_ID == 0x4D530919 && REX_PLATFORM_MAC
++  // Prepare the compute pipelines before the menu map opens. Keep the regular
++  // vertex path for gameplay, unless the caller explicitly requests compute.
++  if (mode == 0 && stores) return true;
++#endif
+   return !(mode == 2 || (mode == 0 && stores && !adreno));
+ }
+ 
+@@ -18701,7 +18734,11 @@ bool NativeGraphicsSystem::RecordMemExportCompute(VkCommandBuffer command_buffer
+   // pool and each stream constant names all of it, so the ranges alone always meet; a particle
+   // update reads and writes its own vertices' particles, so two dispatches of the same shader on
+   // different vertices are independent. Different shaders on the same memory keep the barrier.
+-  const uint32_t batch = REXCVAR_GET(xnative_memexport_batch);
++  uint32_t batch = REXCVAR_GET(xnative_memexport_batch);
++#if XPORT_TITLE_ID == 0x4D530919 && REX_PLATFORM_MAC
++  if (!batch && REXCVAR_GET(xnative_memexport_compute) == 0 && ::Halo4MainMenuMapActive())
++    batch = 1;
++#endif
+   const auto overlap = [](const MemExportRanges& a, const MemExportRanges& b) {
+     for (const auto& x : a)
+       for (const auto& y : b)
+@@ -19986,6 +20023,7 @@ bool NativeGraphicsSystem::InitializeNativeRendererObjects() {
+               ShaderOverrideModeName(shader_override_mode_));
+   if (!CreateNativeUploadBuffer(kNativeUploadBufferSize, upload_buffer_) ||
+       !CreateNativeUploadBuffer(kNativeUploadBufferSize, secondary_upload_buffer_) ||
++      !CreateNullImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 1, 0, zero_image_2d_) ||
+       !CreateNullImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 1, 0, null_texture_2d_) ||
+       !CreateNullImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1, 0,
+                        null_texture_2d_array_) ||
+@@ -21565,10 +21603,10 @@ bool NativeGraphicsSystem::RecordNullImageInitialization(VkCommandBuffer command
+   const ui::vulkan::VulkanDevice* vulkan_device = vulkan_provider->vulkan_device();
+   const auto& dfn = vulkan_device->functions();
+ 
+-  const std::array<VkImage, 4> images = {null_texture_2d_.image, null_texture_2d_array_.image,
++  const std::array<VkImage, 5> images = {zero_image_2d_.image, null_texture_2d_.image, null_texture_2d_array_.image,
+                                          null_texture_3d_.image, null_texture_cube_.image};
+-  const std::array<uint32_t, 4> layer_counts = {1, 1, 1, 6};
+-  std::array<VkImageMemoryBarrier, 4> barriers{};
++  const std::array<uint32_t, 5> layer_counts = {1, 1, 1, 1, 6};
++  std::array<VkImageMemoryBarrier, 5> barriers{};
+   for (size_t index = 0; index < images.size(); ++index) {
+     auto& barrier = barriers[index];
+     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+@@ -21585,6 +21623,7 @@ bool NativeGraphicsSystem::RecordNullImageInitialization(VkCommandBuffer command
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                            uint32_t(barriers.size()), barriers.data()); });
+ 
++  const VkClearColorValue zero{};
+   VkClearColorValue clear_color{};
+   clear_color.float32[0] = 1.0f;
+   clear_color.float32[1] = 1.0f;
+@@ -21592,7 +21631,7 @@ bool NativeGraphicsSystem::RecordNullImageInitialization(VkCommandBuffer command
+   clear_color.float32[3] = 1.0f;
+   for (const auto& barrier : barriers) {
+     profile::CpuCall(profile::CpuOp::kDriverCopy, [&] { return gpu_labels::Transfer(vulkan_device, command_buffer, "xnative/RecordNullImageInitialization/vkCmdClearColorImage", [&] { return dfn.vkCmdClearColorImage(command_buffer, barrier.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+-                             &clear_color, 1, &barrier.subresourceRange); }); });
++                             barrier.image == zero_image_2d_.image ? &zero : &clear_color, 1, &barrier.subresourceRange); }); });
+   }
+ 
+   for (auto& barrier : barriers) {
+@@ -23676,6 +23715,17 @@ bool NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buffer,
+             break;
+           case xenos::DataDimension::kCube:
+             images_cube[stage].imageView = image_view;
++            if (stage == 3 && command.pipeline_state && command.pipeline_state->pixel_shader_resource &&
++                (command.pipeline_state->pixel_shader_resource->hash == 0x84FC094A00D995A1ull ||
++                 command.pipeline_state->pixel_shader_resource->hash == 0x5FF4ABD0FF218899ull)) {
++              images_2d[stage].imageView = zero_image_2d_.view;
++              static bool hits[2]{};
++              bool& reported = hits[command.pipeline_state->pixel_shader_resource->hash == 0x5FF4ABD0FF218899ull];
++              if (!reported) {
++                REXLOG_INFO("Requiem: PS {:016X} cube stage 3 handle {:08X} base {:08X} redirected 2D view to RGBA zero at frame {}", command.pipeline_state->pixel_shader_resource->hash, image->source->handle, image->source->info.memory.base_address, submitted_frame);
++                reported = true;
++              }
++            }
+             break;
+           case xenos::DataDimension::k2DOrStacked:
+             if (image->source->info.is_stacked) {
+@@ -23695,20 +23745,52 @@ bool NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buffer,
+             break;
+         }
+         NativeSamplerKey effective_sampler_key{};
++        auto fetch = command.texture_fetches[stage];
++#if XPORT_TITLE_ID == 0x4D530919 && REX_PLATFORM_MAC
++        // Requiem's three-layer ripple stamp has only the 128x128 level.
++        // Empty tail levels sample as -0.5 after the shader recenters red.
++        if (stage == 0 && command.pipeline_state && command.pipeline_state->pixel_shader_resource &&
++            command.pipeline_state->pixel_shader_resource->hash == 0x66A2985F1054D105ull &&
++            image->width == 256 && image->height == 256 && image->view_range.layerCount == 3 &&
++            image->view_range.baseMipLevel == 1 && image->format == VK_FORMAT_R8G8B8A8_UNORM &&
++            image->source && image->source->info.memory.mip_size == 0x3F000 &&
++            fetch.mip_min_level == 1 && fetch.mip_max_level == 8) {
++          fetch.mip_max_level = fetch.mip_min_level;
++        }
++#endif
+         auto& memo = sampler_memo[stage];
+         if (memo.image_lifetime == image->descriptor_lifetime && memo.sampler_index < native_samplers_.size() &&
+-            std::memcmp(&memo.fetch, &command.texture_fetches[stage], sizeof(memo.fetch)) == 0) {
++            std::memcmp(&memo.fetch, &fetch, sizeof(memo.fetch)) == 0) {
+           sampler = &native_samplers_[memo.sampler_index];
+           effective_sampler_key = memo.effective;
+         } else {
+-          sampler = GetOrCreateSampler(command.texture_fetches[stage], image, &effective_sampler_key);
++          sampler = GetOrCreateSampler(fetch, image, &effective_sampler_key);
+           if (sampler) {
+-            memo.fetch = command.texture_fetches[stage]; memo.image_lifetime = image->descriptor_lifetime;
++            memo.fetch = fetch; memo.image_lifetime = image->descriptor_lifetime;
+             memo.sampler_index = size_t(sampler - native_samplers_.data()); memo.effective = effective_sampler_key;
+           }
+         }
+         if (sampler) {
+           samplers[stage].sampler = sampler->sampler;
++          if (command.pipeline_state && command.pipeline_state->pixel_shader_resource) {
++            const auto ps = command.pipeline_state->pixel_shader_resource->hash;
++            const bool inspect = (ps == 0x66A2985F1054D105ull && stage == 0) ||
++                                 (ps == 0x5E332BD3B813DC89ull && stage == 1) ||
++                                 (ps == 0x5FF4ABD0FF218899ull && (stage == 11 || stage == 24));
++            if (inspect) {
++              static uint32_t reported = 0;
++              if (!(reported & stage_bit)) {
++                const auto& ci = sampler->creation_info;
++                REXLOG_INFO("Ripple PS {:016X} t{} handle {:08X} frame {} mag={} min={} mip={} U={} V={} fmt={} swz={:04o} signed={}{}{}{}",
++                    ps, stage, image->source->handle, submitted_frame, int(ci.magFilter), int(ci.minFilter),
++                    int(ci.mipmapMode), int(ci.addressModeU), int(ci.addressModeV), int(image->format),
++                    uint32_t(command.texture_fetches[stage].swizzle), uint32_t(command.texture_fetches[stage].sign_x),
++                    uint32_t(command.texture_fetches[stage].sign_y), uint32_t(command.texture_fetches[stage].sign_z),
++                    uint32_t(command.texture_fetches[stage].sign_w));
++                reported |= stage_bit;
++              }
++            }
++          }
+         }
+       }
+       // Xcompiler (Halo 4, 2026-11-25): a texture header with no memory (a texture fetch whose base
+@@ -23785,6 +23867,19 @@ bool NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buffer,
+     }
+     if (native_descriptor_backend_ == NativeDescriptorBackend::kIndexed && native_descriptor_paging_) {
+       if (!AssignIndexedWorkingSet(command, descriptor_key)) return false;
++      if (descriptor_key.images_2d[3] == zero_image_2d_.view) {
++        static bool checked[2]{};
++        bool& confirmed = checked[command.pipeline_state->pixel_shader_resource->hash == 0x5FF4ABD0FF218899ull];
++        const auto& slot = native_descriptor_pages_[command.descriptor_page].image_slots[command.texture_descriptor_indices[3]];
++        if (slot.views[0] != zero_image_2d_.view || slot.views[3] != descriptor_key.images_cube[3]) {
++          REXLOG_ERROR("Requiem: working set lost zero binding");
++          return false;
++        }
++        if (!confirmed) {
++          REXLOG_INFO("Requiem: PS {:016X} indexed 2D zero confirmed, cube preserved, frame {}", command.pipeline_state->pixel_shader_resource->hash, submitted_frame);
++          confirmed = true;
++        }
++      }
+       previous_prepared_draw = &command;
+       if (use_prepared_draw_cache) prepared_draw_cache[prepared_slot] = &command;
+     } else {
+@@ -27700,12 +27795,16 @@ bool NativeGraphicsSystem::BindCommonDrawState(
+       std::memcpy(entry + 8, &size, sizeof(size));
+       std::memcpy(entry + 12, &endian, sizeof(endian));
+     };
++    const NativeCommand::ComputedFetch* spawn = nullptr;
+     for (const auto& fetch : command.computed_fetches) {
+       if (!fetch.size || fetch.slot >= kStreamSlotBase) {
+         continue;
+       }
+       VkDeviceAddress data_address = 0;
+-      if (RedirectToMemExportRegion(fetch.address, fetch.size, data_address)) {
++      if (fetch.cpu_spawn) {
++        if (!upload_data(fetch.data, data_address)) return NoteCommonStateFail(__LINE__);
++        spawn = &fetch;
++      } else if (RedirectToMemExportRegion(fetch.address, fetch.size, data_address)) {
+         const uint64_t begin = fetch.address & 0x1FFFFFFFu;
+         memexport_draw_reads_.emplace_back(begin, begin + fetch.size);
+       } else if (fetch.data) {
+@@ -27797,7 +27896,29 @@ bool NativeGraphicsSystem::BindCommonDrawState(
+         if (!(streams_written & (1u << element.stream))) {
+           VkDeviceAddress data_address = 0;
+           uint32_t stream_size = uint32_t(resource->payload.size());
+-          if (RedirectToMemExportRegion(resource->guest_address,
++#if XPORT_TITLE_ID == 0x4D530919 && REX_PLATFORM_MAC
++          // AA37 consumes CPU particle records and packed spawn indices. The preceding
++          // water export can cover the same guest addresses after the pool is reused.
++          // Use the captured draw payload here. The later GPU update and render draws
++          // still read their shader-written particle data through the export region.
++          const bool particle_input = cfetch_vs == 0xAA37D36CF030E32Eull &&
++              resource->endian == 2 &&
++              ((element.stream == 1 && stream_state.stride == 80 && stream_size == 576 * 80) ||
++               (element.stream == 2 && stream_state.stride == 4 && stream_size == 576 * 4));
++          // Reused ripple addresses can also alias CPU-authored ribbon spawn indices.
++          const bool ribbon_indices = (cfetch_vs == 0xE9BF9ECE45D1D20Aull ||
++              cfetch_vs == 0x64689F966593EB14ull) && resource->endian == 2 &&
++              element.stream == 2 && stream_size == 0x400;
++          if (particle_input || ribbon_indices) {
++            const std::shared_ptr<const std::vector<uint8_t>> payload(
++                resource->shared_from_this(), &resource->payload);
++            if (!upload_data(payload, data_address)) return NoteCommonStateFail(__LINE__);
++          } else
++#endif
++          if (spawn && element.stream == 0 && stream_size == spawn->size &&
++              (resource->guest_address & 0x1FFFFFFFu) == spawn->address) {
++            if (!upload_data(spawn->data, data_address)) return NoteCommonStateFail(__LINE__);
++          } else if (RedirectToMemExportRegion(resource->guest_address,
+                                         uint32_t(resource->payload.size()), data_address,
+                                         &stream_size)) {
+             const uint64_t begin = resource->guest_address & 0x1FFFFFFFu;
+@@ -34368,7 +34489,8 @@ bool NativeGraphicsSystem::RecordWatchTextureDump(VkCommandBuffer command_buffer
+   }
+   const uint32_t width = std::max(image.width >> mip, 1u);
+   const uint32_t height = std::max(image.height >> mip, 1u);
+-  const uint32_t size = WatchDumpBytes(image.format, width, height, texel_bytes);
++  const uint32_t layers = texture.handle == 0xAD46BA18 && mip == 1 && image.view_range.layerCount == 3 ? 3u : 1u;
++  const uint32_t size = WatchDumpBytes(image.format, width, height, texel_bytes) * layers;
+   constexpr uint32_t kBufferSize = 320u << 20;  // Xcompiler (Halo 4): room for the pass inspector
+   WatchTextureDump& dump = watch_texture_dumps_[active_frame_slot_];
+   if (size > (8u << 20) || dump.used + size > kBufferSize) return false;
+@@ -34405,7 +34527,7 @@ bool NativeGraphicsSystem::RecordWatchTextureDump(VkCommandBuffer command_buffer
+   image_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+   image_barrier.image = image.resource.image;
+   image_barrier.subresourceRange =
+-      ui::vulkan::util::InitializeSubresourceRange(image.aspect, mip, 1, 0, 1);
++      ui::vulkan::util::InitializeSubresourceRange(image.aspect, mip, 1, 0, layers);
+   dfn.vkCmdPipelineBarrier(command_buffer,
+                            previous_synchronization.stages | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+@@ -34414,7 +34536,7 @@ bool NativeGraphicsSystem::RecordWatchTextureDump(VkCommandBuffer command_buffer
+   copy.bufferOffset = dump.used;
+   copy.imageSubresource.aspectMask = copy_aspect;
+   copy.imageSubresource.mipLevel = mip;
+-  copy.imageSubresource.layerCount = 1;
++  copy.imageSubresource.layerCount = layers;
+   copy.imageExtent = {width, height, 1};
+   dfn.vkCmdCopyImageToBuffer(command_buffer, image.resource.image,
+                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dump.buffer, 1, &copy);
+@@ -34441,7 +34563,7 @@ bool NativeGraphicsSystem::RecordWatchTextureDump(VkCommandBuffer command_buffer
+   entry.aspect = uint32_t(copy_aspect);
+   entry.mip = mip;
+   entry.width = width;
+-  entry.height = height;
++  entry.height = height * layers;
+   entry.bytes_per_texel = texel_bytes;
+   entry.frame = frame;
+   entry.command_index = command_index;
+@@ -34978,7 +35100,38 @@ bool NativeGraphicsSystem::RecordNativeFrame(
+     float hdr_headroom, bool& presenter_transfer_written, bool& presenter_written) {
+   const profile::CpuPhaseScope profile_phase(profile::CpuPhase::kRecording);
+   const profile::CpuScope profile_scope(profile::CpuOp::kRecordFrame);
++  bool use_compute_exports = memexport_compute_enabled_;
++#if XPORT_TITLE_ID == 0x4D530919 && REX_PLATFORM_MAC
++  // A resumed checkpoint can restore the scene without opening its map again.
++  if (::Halo4MainMenuMapActive()) {
++    for (const auto& draw : current_frame_) {
++      if (!draw.pipeline_state || !draw.pipeline_state->pixel_shader_resource) continue;
++      const auto ps = draw.pipeline_state->pixel_shader_resource->hash;
++      if (ps == 0x84FC094A00D995A1ull || ps == 0x5FF4ABD0FF218899ull || ps == 0x66A2985F1054D105ull) {
++        ::Halo4LeaveMenuForGameplay();
++        REXLOG_INFO("Requiem: checkpoint water draw, menu scope off at frame {}", submitted_frame);
++        break;
++      }
++    }
++  }
++#endif
++#if XPORT_TITLE_ID == 0x4D530919 && REX_PLATFORM_MAC
++  if (REXCVAR_GET(xnative_memexport_compute) == 0 &&
++      static_cast<ui::vulkan::VulkanProvider*>(provider_.get())->vulkan_device()
++          ->properties().vertexPipelineStoresAndAtomics)
++    use_compute_exports = use_compute_exports && ::Halo4MainMenuMapActive();
++#endif
+ 
++  if (!use_compute_exports) {
++    static bool logged = false;
++    if (!logged && std::any_of(current_frame_.begin(), current_frame_.end(), [](const auto& draw) {
++      return draw.pipeline_state && draw.pipeline_state->vertex_shader_resource &&
++             draw.pipeline_state->vertex_shader_resource->hash == 0xC6BA55008248B5B7ull;
++    })) {
++      REXLOG_INFO("Requiem: C6BA55008248B5B7 vertex path, compute disabled frame {}", submitted_frame);
++      logged = true;
++    }
++  }
+   SCOPE_profile_cpu_i("gpu", "XPORT Native RecordNativeFrame");
+   EndDrawRepeatCensusFrame();  // rend44: the previous frame's draws become the reference
+   native_draw_state_cache_.Reset(); ubo_bound_layout_ = VK_NULL_HANDLE;
+@@ -36478,10 +36631,10 @@ bool NativeGraphicsSystem::RecordNativeFrame(
+     };
+     // Any command but another memory-export compute draw ends the run of dispatches first.
+     if (memexport_chain_open_ &&
+-        !((queued_command.type == CommandType::kDrawPrimitive ||
++        (!use_compute_exports || !((queued_command.type == CommandType::kDrawPrimitive ||
+            queued_command.type == CommandType::kDrawIndexedPrimitive) &&
+           queued_command.pipeline_state && queued_command.pipeline_state->vertex_shader_resource &&
+-          queued_command.pipeline_state->vertex_shader_resource->memexport_compute_pipeline)) {
++          queued_command.pipeline_state->vertex_shader_resource->memexport_compute_pipeline))) {
+       CloseMemExportChain(command_buffer);
+     }
+     // Optional small-draw culling in the water reflection and shadow passes.
+@@ -37366,7 +37519,7 @@ bool NativeGraphicsSystem::RecordNativeFrame(
+     // Xcompiler (Halo 3): a memory-export draw on a GPU without vertex shader stores runs its
+     // compute version (outside a rendering scope) instead of drawing: its vertices only export.
+     watch_at("memexport-compute");
+-    if (draw_command && memexport_compute_enabled_ && command.pipeline_state &&
++    if (draw_command && use_compute_exports && command.pipeline_state &&
+         command.pipeline_state->vertex_shader_resource &&
+         command.pipeline_state->vertex_shader_resource->memexport_compute_pipeline) {
+       if (rendering) {
+@@ -37514,7 +37667,7 @@ bool NativeGraphicsSystem::RecordNativeFrame(
+           if ((!next_draw && next.type != CommandType::kClear) || !next.pipeline_state) break;
+           const NativePipelineState& next_state = *next.pipeline_state;
+           // A memory-export draw runs as a compute dispatch outside any scope.
+-          if (next_draw && memexport_compute_enabled_ && next_state.vertex_shader_resource &&
++          if (next_draw && use_compute_exports && next_state.vertex_shader_resource &&
+               next_state.vertex_shader_resource->memexport_compute_pipeline) {
+             break;
+           }
+@@ -39707,7 +39860,7 @@ void NativeGraphicsSystem::DestroyNativeRendererObjects() {
+   }
+ 
+   for (NativeImageResource* resource :
+-       {&null_texture_2d_, &null_texture_2d_array_, &null_texture_3d_, &null_texture_cube_}) {
++       {&zero_image_2d_, &null_texture_2d_, &null_texture_2d_array_, &null_texture_3d_, &null_texture_cube_}) {
+     if (resource->view) {
+       profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return dfn.vkDestroyImageView(device, resource->view, nullptr); });
+     }
+diff --git a/third_party/rexglue/src/graphics/xnative/graphics_system.h b/third_party/rexglue/src/graphics/xnative/graphics_system.h
+index 696ef27d..1c796903 100644
+--- a/third_party/rexglue/src/graphics/xnative/graphics_system.h
++++ b/third_party/rexglue/src/graphics/xnative/graphics_system.h
+@@ -867,6 +867,7 @@ class NativeGraphicsSystem final : public system::IGraphicsSystem {
+       // The data's bytes. No data: inside a memory export region when captured, where the draw
+       // reads it on the GPU (RedirectToMemExportRegion), so no copy was taken.
+       uint32_t size = 0;
++      bool cpu_spawn = false;
+     };
+     std::vector<ComputedFetch> computed_fetches;
+     // Xcompiler (Halo 3): the vertex shader reads its vertices itself (XcFetchVertex).
+@@ -2886,6 +2887,7 @@ class NativeGraphicsSystem final : public system::IGraphicsSystem {
+   bool presenter_acquired_ = false;
+   void AcquireNativePresenterImage(VkCommandBuffer);
+   SmaaPipeline smaa_pipeline_;
++  NativeImageResource zero_image_2d_;
+   NativeImageResource null_texture_2d_;
+   NativeImageResource null_texture_2d_array_;
+   NativeImageResource null_texture_3d_;

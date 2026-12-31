@@ -33,6 +33,8 @@ SDL_AppResult SDL_AppInit(void**, int, char**) {
     setenv("XPORT_GAME_DIR",game.c_str(),1);
     setenv("XPORT_SAVE_DIR",save.c_str(),1);
     setenv("XNATIVE_SHADER_CACHE_DIR",shaders.c_str(),1);
+    const auto patches=std::filesystem::path(SDL_GetBasePath())/"patch";
+    setenv("XPORT_PATCH_SHADERS",patches.c_str(),1);
     setenv("XPORT_LANGUAGE","1",1);
     setenv("XPORT_LOG_FILES","1",1);
     setenv("XPORT_LOG_INPUT","1",1);

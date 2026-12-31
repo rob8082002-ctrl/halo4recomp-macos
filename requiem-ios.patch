@@ -1,0 +1,259 @@
+diff --git a/third_party/rexglue/src/graphics/xnative/graphics_system.cpp b/third_party/rexglue/src/graphics/xnative/graphics_system.cpp
+index 7ba3002f..32db856b 100644
+--- a/third_party/rexglue/src/graphics/xnative/graphics_system.cpp
++++ b/third_party/rexglue/src/graphics/xnative/graphics_system.cpp
+@@ -7402,6 +7402,32 @@ bool NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_t co
+     if (vertex_fetch_slots[0] | vertex_fetch_slots[1] | vertex_fetch_slots[2]) {
+       native_command.computed_fetch_shader = true;
+       CaptureComputedFetches(device_state, vertex_fetch_slots, native_command);
++#if XPORT_TITLE_ID == 0x4D530919 && REX_PLATFORM_MAC
++      // The two C6BA draws ping-pong through adjacent 128-record buffers. The
++      // first consumes fresh guest spawns even if its address is also covered
++      // by an older, larger GPU export. The second consumes the first output.
++      const auto shader = producer_state == producer_device_shader_states_.end()
++          ? producer_shader_metadata_.end()
++          : producer_shader_metadata_.find(producer_state->second.vertex_shader);
++      if (shader != producer_shader_metadata_.end() && shader->second.hash == 0xC6BA55008248B5B7ull &&
++          native_command.type == CommandType::kDrawPrimitive) {
++        constexpr size_t stream = kVertexConstantsOffset + 130 * 16;
++        const auto dest = (LoadGuestWord(device_state, stream) << 2) & 0x1FFFFFFFu;
++        const auto format = LoadGuestWord(device_state, stream + 8);
++        const auto count = LoadGuestWord(device_state, stream + 12);
++        for (auto& fetch : native_command.computed_fetches) {
++          if (fetch.slot != 95 || fetch.size != 128 * 128 || fetch.endian != 2 ||
++              (format & 0xFF803F07u) != 0x4B002602u || count != 0x4B004000u ||
++              (dest != fetch.address + fetch.size && dest + fetch.size != fetch.address)) continue;
++          const auto* source = memory_->TranslatePhysical<const uint8_t*>(fetch.address);
++          if (!source) continue;
++          fetch.data = std::make_shared<const std::vector<uint8_t>>(source, source + fetch.size);
++          fetch.cpu_spawn = true;
++          static std::atomic<bool> once{false};
++          if (!once.exchange(true)) REXLOG_INFO("Requiem: C6BA CPU spawn captured");
++        }
++      }
++#endif
+     }
+ #endif
+     for (uint32_t stage = 0; stage < kShaderTextureCount; ++stage) {
+@@ -17059,7 +17085,7 @@ memory::Snapshot NativeGraphicsSystem::CollectNativeMemorySnapshot(uint32_t subm
+   uint64_t null_bytes = 0;
+   uint64_t null_count = 0;
+   for (const NativeImageResource* resource :
+-       {&null_texture_2d_, &null_texture_2d_array_, &null_texture_3d_, &null_texture_cube_}) {
++       {&zero_image_2d_, &null_texture_2d_, &null_texture_2d_array_, &null_texture_3d_, &null_texture_cube_}) {
+     if (resource->memory) {
+       null_bytes += resource->allocation_size;
+       ++null_count;
+@@ -19990,6 +20016,7 @@ bool NativeGraphicsSystem::InitializeNativeRendererObjects() {
+               ShaderOverrideModeName(shader_override_mode_));
+   if (!CreateNativeUploadBuffer(kNativeUploadBufferSize, upload_buffer_) ||
+       !CreateNativeUploadBuffer(kNativeUploadBufferSize, secondary_upload_buffer_) ||
++      !CreateNullImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 1, 0, zero_image_2d_) ||
+       !CreateNullImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 1, 0, null_texture_2d_) ||
+       !CreateNullImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1, 0,
+                        null_texture_2d_array_) ||
+@@ -21569,10 +21596,10 @@ bool NativeGraphicsSystem::RecordNullImageInitialization(VkCommandBuffer command
+   const ui::vulkan::VulkanDevice* vulkan_device = vulkan_provider->vulkan_device();
+   const auto& dfn = vulkan_device->functions();
+ 
+-  const std::array<VkImage, 4> images = {null_texture_2d_.image, null_texture_2d_array_.image,
++  const std::array<VkImage, 5> images = {zero_image_2d_.image, null_texture_2d_.image, null_texture_2d_array_.image,
+                                          null_texture_3d_.image, null_texture_cube_.image};
+-  const std::array<uint32_t, 4> layer_counts = {1, 1, 1, 6};
+-  std::array<VkImageMemoryBarrier, 4> barriers{};
++  const std::array<uint32_t, 5> layer_counts = {1, 1, 1, 1, 6};
++  std::array<VkImageMemoryBarrier, 5> barriers{};
+   for (size_t index = 0; index < images.size(); ++index) {
+     auto& barrier = barriers[index];
+     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+@@ -21589,6 +21616,7 @@ bool NativeGraphicsSystem::RecordNullImageInitialization(VkCommandBuffer command
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                            uint32_t(barriers.size()), barriers.data()); });
+ 
++  const VkClearColorValue zero{};
+   VkClearColorValue clear_color{};
+   clear_color.float32[0] = 1.0f;
+   clear_color.float32[1] = 1.0f;
+@@ -21596,7 +21624,7 @@ bool NativeGraphicsSystem::RecordNullImageInitialization(VkCommandBuffer command
+   clear_color.float32[3] = 1.0f;
+   for (const auto& barrier : barriers) {
+     profile::CpuCall(profile::CpuOp::kDriverCopy, [&] { return gpu_labels::Transfer(vulkan_device, command_buffer, "xnative/RecordNullImageInitialization/vkCmdClearColorImage", [&] { return dfn.vkCmdClearColorImage(command_buffer, barrier.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+-                             &clear_color, 1, &barrier.subresourceRange); }); });
++                             barrier.image == zero_image_2d_.image ? &zero : &clear_color, 1, &barrier.subresourceRange); }); });
+   }
+ 
+   for (auto& barrier : barriers) {
+@@ -23680,6 +23708,17 @@ bool NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buffer,
+             break;
+           case xenos::DataDimension::kCube:
+             images_cube[stage].imageView = image_view;
++            if (stage == 3 && command.pipeline_state && command.pipeline_state->pixel_shader_resource &&
++                (command.pipeline_state->pixel_shader_resource->hash == 0x84FC094A00D995A1ull ||
++                 command.pipeline_state->pixel_shader_resource->hash == 0x5FF4ABD0FF218899ull)) {
++              images_2d[stage].imageView = zero_image_2d_.view;
++              static bool hits[2]{};
++              bool& reported = hits[command.pipeline_state->pixel_shader_resource->hash == 0x5FF4ABD0FF218899ull];
++              if (!reported) {
++                REXLOG_INFO("Requiem: PS {:016X} cube stage 3 handle {:08X} base {:08X} redirected 2D view to RGBA zero at frame {}", command.pipeline_state->pixel_shader_resource->hash, image->source->handle, image->source->info.memory.base_address, submitted_frame);
++                reported = true;
++              }
++            }
+             break;
+           case xenos::DataDimension::k2DOrStacked:
+             if (image->source->info.is_stacked) {
+@@ -23699,20 +23738,54 @@ bool NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buffer,
+             break;
+         }
+         NativeSamplerKey effective_sampler_key{};
++        auto fetch = command.texture_fetches[stage];
++#if XPORT_TITLE_ID == 0x4D530919 && REX_PLATFORM_MAC
++        // Requiem's three-layer ripple stamp has only the 128x128 level.
++        // Empty tail levels sample as -0.5 after the shader recenters red.
++        if (stage == 0 && command.pipeline_state && command.pipeline_state->pixel_shader_resource &&
++            command.pipeline_state->pixel_shader_resource->hash == 0x66A2985F1054D105ull &&
++            image->width == 256 && image->height == 256 && image->view_range.layerCount == 3 &&
++            image->view_range.baseMipLevel == 1 && image->format == VK_FORMAT_R8G8B8A8_UNORM &&
++            image->source && image->source->info.memory.mip_size == 0x3F000 &&
++            fetch.mip_min_level == 1 && fetch.mip_max_level == 8) {
++          fetch.mip_max_level = fetch.mip_min_level;
++          static std::atomic<bool> once{false};
++          if (!once.exchange(true)) REXLOG_INFO("Requiem: ripple stamp limited to mip 1");
++        }
++#endif
+         auto& memo = sampler_memo[stage];
+         if (memo.image_lifetime == image->descriptor_lifetime && memo.sampler_index < native_samplers_.size() &&
+-            std::memcmp(&memo.fetch, &command.texture_fetches[stage], sizeof(memo.fetch)) == 0) {
++            std::memcmp(&memo.fetch, &fetch, sizeof(memo.fetch)) == 0) {
+           sampler = &native_samplers_[memo.sampler_index];
+           effective_sampler_key = memo.effective;
+         } else {
+-          sampler = GetOrCreateSampler(command.texture_fetches[stage], image, &effective_sampler_key);
++          sampler = GetOrCreateSampler(fetch, image, &effective_sampler_key);
+           if (sampler) {
+-            memo.fetch = command.texture_fetches[stage]; memo.image_lifetime = image->descriptor_lifetime;
++            memo.fetch = fetch; memo.image_lifetime = image->descriptor_lifetime;
+             memo.sampler_index = size_t(sampler - native_samplers_.data()); memo.effective = effective_sampler_key;
+           }
+         }
+         if (sampler) {
+           samplers[stage].sampler = sampler->sampler;
++          if (command.pipeline_state && command.pipeline_state->pixel_shader_resource) {
++            const auto ps = command.pipeline_state->pixel_shader_resource->hash;
++            const bool inspect = (ps == 0x66A2985F1054D105ull && stage == 0) ||
++                                 (ps == 0x5E332BD3B813DC89ull && stage == 1) ||
++                                 (ps == 0x5FF4ABD0FF218899ull && (stage == 11 || stage == 24));
++            if (inspect) {
++              static uint32_t reported = 0;
++              if (!(reported & stage_bit)) {
++                const auto& ci = sampler->creation_info;
++                REXLOG_INFO("Ripple PS {:016X} t{} handle {:08X} frame {} mag={} min={} mip={} U={} V={} fmt={} swz={:04o} signed={}{}{}{}",
++                    ps, stage, image->source->handle, submitted_frame, int(ci.magFilter), int(ci.minFilter),
++                    int(ci.mipmapMode), int(ci.addressModeU), int(ci.addressModeV), int(image->format),
++                    uint32_t(command.texture_fetches[stage].swizzle), uint32_t(command.texture_fetches[stage].sign_x),
++                    uint32_t(command.texture_fetches[stage].sign_y), uint32_t(command.texture_fetches[stage].sign_z),
++                    uint32_t(command.texture_fetches[stage].sign_w));
++                reported |= stage_bit;
++              }
++            }
++          }
+         }
+       }
+       // Xcompiler (Halo 4, 2026-11-25): a texture header with no memory (a texture fetch whose base
+@@ -23789,6 +23862,19 @@ bool NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buffer,
+     }
+     if (native_descriptor_backend_ == NativeDescriptorBackend::kIndexed && native_descriptor_paging_) {
+       if (!AssignIndexedWorkingSet(command, descriptor_key)) return false;
++      if (descriptor_key.images_2d[3] == zero_image_2d_.view) {
++        static bool checked[2]{};
++        bool& confirmed = checked[command.pipeline_state->pixel_shader_resource->hash == 0x5FF4ABD0FF218899ull];
++        const auto& slot = native_descriptor_pages_[command.descriptor_page].image_slots[command.texture_descriptor_indices[3]];
++        if (slot.views[0] != zero_image_2d_.view || slot.views[3] != descriptor_key.images_cube[3]) {
++          REXLOG_ERROR("Requiem: working set lost zero binding");
++          return false;
++        }
++        if (!confirmed) {
++          REXLOG_INFO("Requiem: PS {:016X} indexed 2D zero confirmed, cube preserved, frame {}", command.pipeline_state->pixel_shader_resource->hash, submitted_frame);
++          confirmed = true;
++        }
++      }
+       previous_prepared_draw = &command;
+       if (use_prepared_draw_cache) prepared_draw_cache[prepared_slot] = &command;
+     } else {
+@@ -27704,12 +27790,16 @@ bool NativeGraphicsSystem::BindCommonDrawState(
+       std::memcpy(entry + 8, &size, sizeof(size));
+       std::memcpy(entry + 12, &endian, sizeof(endian));
+     };
++    const NativeCommand::ComputedFetch* spawn = nullptr;
+     for (const auto& fetch : command.computed_fetches) {
+       if (!fetch.size || fetch.slot >= kStreamSlotBase) {
+         continue;
+       }
+       VkDeviceAddress data_address = 0;
+-      if (RedirectToMemExportRegion(fetch.address, fetch.size, data_address)) {
++      if (fetch.cpu_spawn) {
++        if (!upload_data(fetch.data, data_address)) return NoteCommonStateFail(__LINE__);
++        spawn = &fetch;
++      } else if (RedirectToMemExportRegion(fetch.address, fetch.size, data_address)) {
+         const uint64_t begin = fetch.address & 0x1FFFFFFFu;
+         memexport_draw_reads_.emplace_back(begin, begin + fetch.size);
+       } else if (fetch.data) {
+@@ -27801,7 +27891,29 @@ bool NativeGraphicsSystem::BindCommonDrawState(
+         if (!(streams_written & (1u << element.stream))) {
+           VkDeviceAddress data_address = 0;
+           uint32_t stream_size = uint32_t(resource->payload.size());
+-          if (RedirectToMemExportRegion(resource->guest_address,
++#if XPORT_TITLE_ID == 0x4D530919 && REX_PLATFORM_MAC
++          // AA37 consumes CPU particle records and packed spawn indices. The preceding
++          // water export can cover the same guest addresses after the pool is reused.
++          // Use the captured draw payload here. The later GPU update and render draws
++          // still read their shader-written particle data through the export region.
++          const bool particle_input = cfetch_vs == 0xAA37D36CF030E32Eull &&
++              resource->endian == 2 &&
++              ((element.stream == 1 && stream_state.stride == 80 && stream_size == 576 * 80) ||
++               (element.stream == 2 && stream_state.stride == 4 && stream_size == 576 * 4));
++          // Reused ripple addresses can also alias CPU-authored ribbon spawn indices.
++          const bool ribbon_indices = (cfetch_vs == 0xE9BF9ECE45D1D20Aull ||
++              cfetch_vs == 0x64689F966593EB14ull) && resource->endian == 2 &&
++              element.stream == 2 && stream_size == 0x400;
++          if (particle_input || ribbon_indices) {
++            const std::shared_ptr<const std::vector<uint8_t>> payload(
++                resource->shared_from_this(), &resource->payload);
++            if (!upload_data(payload, data_address)) return NoteCommonStateFail(__LINE__);
++          } else
++#endif
++          if (spawn && element.stream == 0 && stream_size == spawn->size &&
++              (resource->guest_address & 0x1FFFFFFFu) == spawn->address) {
++            if (!upload_data(spawn->data, data_address)) return NoteCommonStateFail(__LINE__);
++          } else if (RedirectToMemExportRegion(resource->guest_address,
+                                         uint32_t(resource->payload.size()), data_address,
+                                         &stream_size)) {
+             const uint64_t begin = resource->guest_address & 0x1FFFFFFFu;
+@@ -39711,7 +39823,7 @@ void NativeGraphicsSystem::DestroyNativeRendererObjects() {
+   }
+ 
+   for (NativeImageResource* resource :
+-       {&null_texture_2d_, &null_texture_2d_array_, &null_texture_3d_, &null_texture_cube_}) {
++       {&zero_image_2d_, &null_texture_2d_, &null_texture_2d_array_, &null_texture_3d_, &null_texture_cube_}) {
+     if (resource->view) {
+       profile::CpuCall(profile::CpuOp::kDriverDestruction, [&] { return dfn.vkDestroyImageView(device, resource->view, nullptr); });
+     }
+diff --git a/third_party/rexglue/src/graphics/xnative/graphics_system.h b/third_party/rexglue/src/graphics/xnative/graphics_system.h
+index 696ef27d..1c796903 100644
+--- a/third_party/rexglue/src/graphics/xnative/graphics_system.h
++++ b/third_party/rexglue/src/graphics/xnative/graphics_system.h
+@@ -867,6 +867,7 @@ class NativeGraphicsSystem final : public system::IGraphicsSystem {
+       // The data's bytes. No data: inside a memory export region when captured, where the draw
+       // reads it on the GPU (RedirectToMemExportRegion), so no copy was taken.
+       uint32_t size = 0;
++      bool cpu_spawn = false;
+     };
+     std::vector<ComputedFetch> computed_fetches;
+     // Xcompiler (Halo 3): the vertex shader reads its vertices itself (XcFetchVertex).
+@@ -2886,6 +2887,7 @@ class NativeGraphicsSystem final : public system::IGraphicsSystem {
+   bool presenter_acquired_ = false;
+   void AcquireNativePresenterImage(VkCommandBuffer);
+   SmaaPipeline smaa_pipeline_;
++  NativeImageResource zero_image_2d_;
+   NativeImageResource null_texture_2d_;
+   NativeImageResource null_texture_2d_array_;
+   NativeImageResource null_texture_3d_;
